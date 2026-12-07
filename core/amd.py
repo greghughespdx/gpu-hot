@@ -22,6 +22,7 @@ MAX_AMD_SMI_BYTES = 1024 * 1024
 MAX_PCI_IDS_BYTES = 4 * 1024 * 1024
 AMD_SMI_TIMEOUT = 5
 AMD_SMI_INTERVAL = 10.0
+KFD_PROCESSES = Path("/sys/class/kfd/kfd/proc")
 PCI_IDS_PATHS = (Path("/usr/share/misc/pci.ids"), Path("/usr/share/hwdata/pci.ids"))
 
 _CARD_RE = re.compile(r"card(\d+)$")
@@ -303,6 +304,7 @@ class AMDCollector:
         self._smi_metrics: dict[str, dict] = {}
         self._smi_names: dict[str, str] = {}
         self._fallback_names: dict[str, str] = {}
+        self._reported_inactive_kfd = False
 
     @staticmethod
     def _gpu_id_for_device(device: AMDDevice) -> str:
@@ -467,7 +469,7 @@ class AMDCollector:
             self._smi_processes,
             self._smi_metrics,
             self._smi_names,
-        ) = self._collect_smi_enrichment(ordinal_map)
+        ) = self._collect_smi_enrichment(ordinal_map, self._kfd_gpu_ids(list_json, ordinal_map))
 
     def _clear_smi_enrichment(self) -> None:
         self._smi_processes = []
@@ -475,14 +477,14 @@ class AMDCollector:
         self._smi_names = {}
 
     def _collect_smi_enrichment(
-        self, ordinal_map: dict[str, str]
+        self, ordinal_map: dict[str, str], kfd_gpu_ids: dict[str, int]
     ) -> tuple[list[dict], dict[str, dict], dict[str, str]]:
         process_json = self._run_json([self.amd_smi_path, "process", "--json"])
         metric_json = self._run_json([self.amd_smi_path, "metric", "--json"])
         static_json = self._run_json(
             [self.amd_smi_path, "static", "--asic", "--json"]
         )
-        processes = self._extract_process_records(process_json, ordinal_map)
+        processes = self._extract_process_records(process_json, ordinal_map, kfd_gpu_ids)
         metrics = self._extract_metric_records(metric_json, ordinal_map)
         names = self._extract_name_records(static_json, ordinal_map)
         return processes, metrics, names
@@ -627,47 +629,64 @@ class AMDCollector:
             return None
         return self._gpu_id_for_device(self.device_by_index[device_index])
 
-    def _extract_process_records(self, payload: object, ordinal_map: dict[str, str]) -> list[dict]:
+    def _kfd_gpu_ids(self, payload: object, ordinal_map: dict[str, str]) -> dict[str, int]:
+        gpu_ids = {}
+        for record in self._smi_list_records(payload) or []:
+            if isinstance(record, dict):
+                gpu_id = self._record_index(record, ordinal_map)
+                kfd_id = record.get("kfd_id")
+                if gpu_id is not None and type(kfd_id) is int and kfd_id > 0:
+                    gpu_ids[gpu_id] = kfd_id
+        return gpu_ids
+
+    def _extract_process_records(
+        self, payload: object, ordinal_map: dict[str, str], kfd_gpu_ids: dict[str, int]
+    ) -> list[dict]:
         if not isinstance(payload, list):
             return []
         process_records: list[dict] = []
+        models: dict[tuple[str, float | None], str | None] = {}
         for gpu_record in payload:
-            process_records.extend(self._processes_for_gpu_record(gpu_record, ordinal_map))
+            if not isinstance(gpu_record, dict):
+                continue
+            gpu_id = self._record_index(gpu_record, ordinal_map)
+            if gpu_id is None:
+                logger.warning("amd-smi process record has unknown GPU")
+                continue
+            process_list = gpu_record.get("process_list", gpu_record.get("processes", []))
+            if not isinstance(process_list, list):
+                continue
+            for entry in process_list:
+                info = entry.get("process_info", entry) if isinstance(entry, dict) else None
+                if not isinstance(info, dict) or not self._valid_process(info.get("pid"), info.get("name")):
+                    continue
+                pid = str(info["pid"])
+                memory_mib, kernel_confirmed = self._resident_memory_mib(info, kfd_gpu_ids.get(gpu_id))
+                if kernel_confirmed and memory_mib == 0:
+                    continue
+                model_key = (pid, memory_mib)
+                if model_key not in models:
+                    models[model_key] = model_for_pid(pid, memory_mib)
+                process_records.append(self._build_process_record(info, gpu_id, memory_mib, models[model_key]))
         return process_records
 
-    def _processes_for_gpu_record(
-        self, gpu_record: object, ordinal_map: dict[str, str]
-    ) -> list[dict]:
-        if not isinstance(gpu_record, dict):
-            return []
-        gpu_id = self._record_index(gpu_record, ordinal_map)
-        if not gpu_id:
-            logger.warning("amd-smi process record has unknown GPU")
-            return []
-        process_list = gpu_record.get("process_list", gpu_record.get("processes", []))
-        if not isinstance(process_list, list):
-            return []
-        return [
-            process_record
-            for process_entry in process_list
-            if (process_record := self._process_record(process_entry, gpu_id)) is not None
-        ]
+    def _resident_memory_mib(
+        self, process_info: dict, kfd_id: int | None
+    ) -> tuple[float | None, bool]:
+        # Older amd-smi releases can list a process on every visible card.
+        if kfd_id is not None:
+            pid = str(int(process_info["pid"]))
+            vram = _read_number(KFD_PROCESSES / pid / f"vram_{kfd_id}")
+            if vram is not None and vram >= 0:
+                return _value_in_mib(vram), True
+        if not self._reported_inactive_kfd:
+            logger.warning("AMD per-card process memory could not be verified by KFD; using amd-smi process listings")
+            self._reported_inactive_kfd = True
+        return self._process_memory_mib(process_info), False
 
-    def _process_record(self, process_entry: object, gpu_id: str) -> dict | None:
-        process_info = (
-            process_entry.get("process_info", process_entry)
-            if isinstance(process_entry, dict)
-            else None
-        )
-        if not isinstance(process_info, dict):
-            return None
-        process_id = process_info.get("pid")
-        process_name = process_info.get("name")
-        if not self._valid_process(process_id, process_name):
-            return None
-        return self._build_process_record(process_info, gpu_id)
-
-    def _build_process_record(self, process_info: dict, gpu_id: str) -> dict:
+    def _build_process_record(
+        self, process_info: dict, gpu_id: str, memory_mib: float | None, model: str | None
+    ) -> dict:
         process_record = {
             "pid": str(process_info["pid"]),
             "name": Path(process_info["name"]).name,
@@ -676,10 +695,8 @@ class AMDCollector:
         device_uuid = self._device_uuid(gpu_id)
         if device_uuid is not None:
             process_record["gpu_uuid"] = device_uuid
-        memory_mib = self._process_memory_mib(process_info)
         if memory_mib is not None:
             process_record["memory"] = memory_mib
-        model = model_for_pid(process_info["pid"], memory_mib)
         if model:
             process_record["model"] = model
         return process_record
@@ -688,7 +705,8 @@ class AMDCollector:
     def _valid_process(process_id: object, process_name: object) -> bool:
         return (
             isinstance(process_id, (int, str))
-            and str(process_id).isdigit()
+            and re.fullmatch(r"[0-9]{1,10}", str(process_id)) is not None
+            and int(process_id) > 0
             and isinstance(process_name, str)
             and bool(process_name.strip())
         )

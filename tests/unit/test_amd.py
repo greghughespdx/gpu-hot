@@ -71,7 +71,11 @@ class TestAMDCollection:
             '--alias', 'qwen38-q4'
         ]
         with patch('psutil.Process', return_value=process):
-            record = collector._build_process_record({'pid': 18679, 'name': 'llama-server'}, '0')
+            record = collector._extract_process_records(
+                [{'gpu': 0, 'processes': [{'pid': 18679, 'name': 'llama-server',
+                                            'mem_usage': {'value': 3, 'unit': 'GB'}}]}],
+                {'0': '0'}, {},
+            )[0]
         assert record['model'] == 'qwen38-q4'
 
     def test_amd_ollama_record_uses_reported_gpu_memory(self, tmp_path, monkeypatch):
@@ -229,11 +233,11 @@ class TestAMDCollection:
         process_payload = [
             {
                 "gpu": 0,
-                "process_list": [{"process_info": {"name": "card-two", "pid": 202}}],
+                "process_list": [{"process_info": {"name": "card-two", "pid": 202, "mem_usage": {"value": 1}}}],
             },
             {
                 "gpu": 1,
-                "process_list": [{"process_info": {"name": "card-one", "pid": 101}}],
+                "process_list": [{"process_info": {"name": "card-one", "pid": 101, "mem_usage": {"value": 1}}}],
             },
         ]
         metric_payload = {
@@ -364,3 +368,50 @@ class TestAMDCollection:
             data, processes = collector.collect()
         assert data["0"]["memory_total"] > 0
         assert processes == []
+
+
+def test_kernel_residency_overrides_visible_card_rows(tmp_path, monkeypatch):
+    collector = _collector()
+    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path)
+    process_root = tmp_path / "1698"
+    process_root.mkdir()
+    (process_root / "vram_29921").write_text("24757153792")
+    (process_root / "vram_62528").write_text("0")
+    (tmp_path / "8").mkdir()
+    (tmp_path / "8" / "vram_62528").write_text("0")
+
+    def process(pid, name, memory):
+        return {"pid": pid, "name": name, "memory_usage": {
+            "vram_mem": {"value": memory, "unit": "B"},
+            "gtt_mem": {"value": 2048000, "unit": "B"},
+        }}
+
+    # SMI indices are reversed relative to the stable device IDs.
+    ordinals = {"0": "1", "1": "0"}
+    listing = [{"gpu": 0, "kfd_id": 62528}, {"gpu": 1, "kfd_id": 29921}]
+    records = [
+        {"gpu": 0, "process_list": [
+            process(1698, "llama-server", 40000),
+            process(7, "other-engine", 1),
+            process(8, "gtt-only", 0),
+        ]},
+        {"gpu": 1, "process_list": [process(1698, "llama-server", 24112620000)]},
+    ]
+    names = {("1698", 24757153792 / 1024**2): "Bolt", ("7", 1 / 1024**2): "AnotherModel.gguf"}
+    with patch("core.amd.model_for_pid", side_effect=lambda pid, memory: names[pid, memory]):
+        result = collector._extract_process_records(records, ordinals, collector._kfd_gpu_ids(listing, ordinals))
+    assert [(p["gpu_id"], p["model"]) for p in result] == [("1", "AnotherModel.gguf"), ("0", "Bolt")]
+    assert result[1]["memory"] == 24757153792 / 1024**2
+
+
+def test_unavailable_kfd_retains_old_process_rows_and_logs_once(tmp_path, monkeypatch, caplog):
+    collector = _collector()
+    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path)
+    rows = [{"pid": 21, "name": "no-memory"},
+            {"pid": 22, "name": "zero-memory", "mem_usage": {"value": 0}},
+            {"pid": 23, "name": "unknown-memory", "mem_usage": {"value": "N/A"}}]
+    with patch("core.amd.model_for_pid", return_value=None):
+        for _ in range(2):
+            payload = collector._extract_process_records([{"gpu": 0, "process_list": rows}], {"0": "0"}, {"0": 62528})
+            assert [(p["pid"], p.get("memory")) for p in payload] == [("21", None), ("22", 0), ("23", None)]
+    assert caplog.text.count("could not be verified by KFD") == 1
