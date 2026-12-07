@@ -382,6 +382,8 @@ def test_kernel_residency_overrides_visible_card_rows(tmp_path, monkeypatch):
     process_root.mkdir()
     (process_root / "vram_29921").write_text("24757153792")
     (process_root / "vram_62528").write_text("0")
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "vram_62528").write_text("4096")
     (tmp_path / "8").mkdir()
     (tmp_path / "8" / "vram_62528").write_text("0")
 
@@ -402,16 +404,16 @@ def test_kernel_residency_overrides_visible_card_rows(tmp_path, monkeypatch):
         ]},
         {"gpu": 1, "process_list": [process(1698, "llama-server", 24112620000)]},
     ]
-    names = {("1698", 24757153792 / 1024**2): "Bolt", ("7", 1 / 1024**2): "AnotherModel.gguf"}
+    names = {("1698", 24757153792 / 1024**2): "Bolt", ("7", 4096 / 1024**2): "AnotherModel.gguf"}
     with patch("core.amd.model_for_pid", side_effect=lambda pid, memory: names[pid, memory]):
         result = collector._extract_process_records(records, ordinals, collector._kfd_gpu_ids(listing, ordinals))
     assert [(p["gpu_id"], p["model"]) for p in result] == [("1", "AnotherModel.gguf"), ("0", "Bolt")]
     assert result[1]["memory"] == 24757153792 / 1024**2
 
 
-def test_unavailable_kfd_retains_old_process_rows_and_logs_once(tmp_path, monkeypatch, caplog):
+def test_absent_kfd_tree_retains_old_process_rows_and_logs_once(tmp_path, monkeypatch, caplog):
     collector = _collector()
-    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path)
+    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path / "missing")
     rows = [{"pid": 21, "name": "no-memory"},
             {"pid": 22, "name": "zero-memory", "mem_usage": {"value": 0}},
             {"pid": 23, "name": "unknown-memory", "mem_usage": {"value": "N/A"}}]
@@ -419,4 +421,39 @@ def test_unavailable_kfd_retains_old_process_rows_and_logs_once(tmp_path, monkey
         for _ in range(2):
             payload = collector._extract_process_records([{"gpu": 0, "process_list": rows}], {"0": "0"}, {"0": 62528})
             assert [(p["pid"], p.get("memory")) for p in payload] == [("21", None), ("22", 0), ("23", None)]
-    assert caplog.text.count("could not be verified by KFD") == 1
+    assert caplog.text.count("KFD process tree is absent") == 1
+
+
+@pytest.mark.parametrize("fault", ["missing", "unreadable", "garbage", "exited", "unmapped"])
+def test_present_kfd_tree_never_publishes_unverified_card(tmp_path, monkeypatch, caplog, fault):
+    collector = _collector()
+    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path)
+    visible_elsewhere = tmp_path / "1698"
+    visible_elsewhere.mkdir()
+    (visible_elsewhere / "vram_29921").write_text("24757153792")
+    candidate_pid = 7 if fault == "exited" else 1698
+    unverified = visible_elsewhere / "vram_62528"
+    if fault == "garbage":
+        unverified.write_text("bad bytes")
+    if fault == "unreadable":
+        unverified.write_text("40000")
+        original_open = Path.open
+
+        def denied_open(file, *args, **kwargs):
+            if file == unverified:
+                raise PermissionError
+            return original_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", denied_open)
+
+    rows = [
+        {"gpu": 0, "process_list": [{"pid": 1698, "name": "llama-server"}]},
+        {"gpu": 1, "process_list": [{"pid": candidate_pid, "name": "llama-server",
+                                    "mem_usage": {"value": 40000, "unit": "B"}}]},
+    ]
+    kfd_ids = {"0": 29921} if fault == "unmapped" else {"0": 29921, "1": 62528}
+    with patch("core.amd.model_for_pid", return_value="Bolt"):
+        for _ in range(2):
+            result = collector._extract_process_records(rows, {"0": "0", "1": "1"}, kfd_ids)
+            assert [(record["gpu_id"], record["pid"]) for record in result] == [("0", "1698")]
+    assert caplog.text.count("unknown per-card KFD residency were omitted") == 1

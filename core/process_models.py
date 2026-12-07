@@ -1,25 +1,18 @@
-"""Identify a loaded model from process arguments or its own model server."""
+"""Identify a loaded model from explicit process arguments."""
 
 import hashlib
 import json
 import math
 import os
 import re
-import socket
 import time
 from collections.abc import Sequence
-from contextlib import suppress
 from functools import lru_cache
-from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from threading import Timer
 from urllib import error, request
 
 import psutil
 
-MODEL_RESPONSE_LIMIT = 64 * 1024
-MODEL_PROBE_TIMEOUT = 0.25
-MODEL_PROBE_CACHE_SECONDS = 30
 MODEL_FILE_EXTENSIONS = {".gguf", ".safetensors", ".onnx"}
 MODEL_FLAGS = {
     "llama-server": ("-m", "--model"),
@@ -228,82 +221,9 @@ def _vllm_model_name(value: str | None) -> str | None:
     return _safe_model_name(value)
 
 
-def _same_network_namespace(pid: int) -> bool:
-    local = os.stat("/proc/self/ns/net")
-    peer = os.stat(f"/proc/{pid}/ns/net")
-    return (local.st_dev, local.st_ino) == (peer.st_dev, peer.st_ino)
-
-
-def _close_at_deadline(sock: socket.socket) -> None:
-    with suppress(OSError):
-        sock.shutdown(socket.SHUT_RDWR)
-
-
-def _model_from_listener(process: psutil.Process, requested_port: int | None) -> str | None:
-    local_ports = {
-        connection.laddr.port
-        for connection in process.connections(kind="tcp4")
-        if connection.status == psutil.CONN_LISTEN
-        and connection.laddr
-        and connection.laddr.ip in {"127.0.0.1", "0.0.0.0"}
-    }
-    if requested_port is not None:
-        local_ports.intersection_update({requested_port})
-    if len(local_ports) != 1 or not process.is_running():
-        return None
-    port = local_ports.pop()
-
-    connection = HTTPConnection("127.0.0.1", port, timeout=MODEL_PROBE_TIMEOUT)
-    deadline = time.monotonic() + MODEL_PROBE_TIMEOUT
-    timeout = None
-    try:
-        connection.connect()
-        timeout = Timer(max(0, deadline - time.monotonic()), _close_at_deadline, args=(connection.sock,))
-        timeout.daemon = True
-        timeout.start()
-        connection.request("GET", "/v1/models")
-        response = connection.getresponse()
-        if response.status != 200:
-            return None
-        raw = response.read(MODEL_RESPONSE_LIMIT + 1)
-        if len(raw) > MODEL_RESPONSE_LIMIT:
-            return None
-        payload = json.loads(raw)
-    finally:
-        if timeout is not None:
-            timeout.cancel()
-        connection.close()
-
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
-        return None
-    model = data[0].get("id")
-    if isinstance(model, str) and len(model) <= 256 and process.is_running() and time.monotonic() <= deadline:
-        return _safe_model_name(model)
-    return None
-
-
-@lru_cache(maxsize=256)
-def _cached_listener_model(pid: int, created_at: float, port: int | None, _cache_window: int) -> str | None:
-    try:
-        process = psutil.Process(pid)
-        if process.create_time() != created_at or not _same_network_namespace(pid):
-            return None
-        return _model_from_listener(process, port)
-    except (ValueError, TypeError, OverflowError, psutil.Error, OSError, HTTPException, RecursionError):
-        return None
-
-
 def model_for_pid(pid: int | str, gpu_memory_mib: float | None = None) -> str | None:
-    """Read arguments first, then try the process's unambiguous local listener."""
+    """Read explicit model arguments when visible."""
     try:
-        process = psutil.Process(int(pid))
-        argv = process.cmdline()
-        model = model_from_command_line(argv, gpu_memory_mib)
-        if model:
-            return model
-        port = _option(argv[1:], "--port")
-        window = int(time.monotonic() // MODEL_PROBE_CACHE_SECONDS)
-        return _cached_listener_model(int(pid), process.create_time(), int(port) if port else None, window)
-    except (ValueError, TypeError, OverflowError, psutil.Error, OSError, HTTPException, RecursionError):
+        return model_from_command_line(psutil.Process(int(pid)).cmdline(), gpu_memory_mib)
+    except (ValueError, TypeError, OverflowError, psutil.Error, OSError):
         return None

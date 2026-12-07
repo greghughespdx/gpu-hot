@@ -305,6 +305,7 @@ class AMDCollector:
         self._smi_names: dict[str, str] = {}
         self._fallback_names: dict[str, str] = {}
         self._reported_inactive_kfd = False
+        self._reported_unknown_residency = False
 
     @staticmethod
     def _gpu_id_for_device(device: AMDDevice) -> str:
@@ -644,6 +645,14 @@ class AMDCollector:
     ) -> list[dict]:
         if not isinstance(payload, list):
             return []
+        kfd_tree_present = True
+        try:
+            KFD_PROCESSES.stat()
+        except FileNotFoundError:
+            kfd_tree_present = False
+        except OSError:
+            # An unreadable tree cannot establish that KFD is absent.
+            pass
         process_records: list[dict] = []
         models: dict[tuple[str, float | None], str | None] = {}
         for gpu_record in payload:
@@ -661,8 +670,8 @@ class AMDCollector:
                 if not isinstance(info, dict) or not self._valid_process(info.get("pid"), info.get("name")):
                     continue
                 pid = str(info["pid"])
-                memory_mib, kernel_confirmed = self._resident_memory_mib(info, kfd_gpu_ids.get(gpu_id))
-                if kernel_confirmed and memory_mib == 0:
+                memory_mib, publish = self._resident_memory_mib(info, kfd_gpu_ids.get(gpu_id), kfd_tree_present)
+                if not publish:
                     continue
                 model_key = (pid, memory_mib)
                 if model_key not in models:
@@ -671,18 +680,24 @@ class AMDCollector:
         return process_records
 
     def _resident_memory_mib(
-        self, process_info: dict, kfd_id: int | None
+        self, process_info: dict, kfd_id: int | None, kfd_tree_present: bool
     ) -> tuple[float | None, bool]:
-        # Older amd-smi releases can list a process on every visible card.
-        if kfd_id is not None:
-            pid = str(int(process_info["pid"]))
-            vram = _read_number(KFD_PROCESSES / pid / f"vram_{kfd_id}")
-            if vram is not None and vram >= 0:
-                return _value_in_mib(vram), True
-        if not self._reported_inactive_kfd:
-            logger.warning("AMD per-card process memory could not be verified by KFD; using amd-smi process listings")
-            self._reported_inactive_kfd = True
-        return self._process_memory_mib(process_info), False
+        if not kfd_tree_present:
+            if not self._reported_inactive_kfd:
+                logger.warning("AMD KFD process tree is absent; using amd-smi process listings")
+                self._reported_inactive_kfd = True
+            return self._process_memory_mib(process_info), True
+        # amd-smi can list a process on every visible card. Once KFD is
+        # available, a missing or unreadable per-card sample cannot prove residency.
+        pid = str(int(process_info["pid"]))
+        raw = _read_text(KFD_PROCESSES / pid / f"vram_{kfd_id}", max_bytes=32) if kfd_id is not None else None
+        if raw is not None and re.fullmatch(r"[0-9]{1,20}", raw):
+            vram_bytes = int(raw)
+            return _value_in_mib(vram_bytes), vram_bytes > 0
+        if not self._reported_unknown_residency:
+            logger.warning("AMD process rows with unknown per-card KFD residency were omitted")
+            self._reported_unknown_residency = True
+        return None, False
 
     def _build_process_record(
         self, process_info: dict, gpu_id: str, memory_mib: float | None, model: str | None
