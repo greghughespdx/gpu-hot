@@ -1,5 +1,6 @@
 """Model labels come from recognized process arguments, not a model catalog."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psutil
@@ -40,7 +41,7 @@ def test_vllm_servers_use_model_argument():
 
 
 def test_unknown_or_incomplete_process_has_no_model():
-    assert model_from_command_line(["python", "train.py", "-m", "/tmp/weights.gguf"]) is None
+    assert model_from_command_line(["python", "-m", "server.module"]) is None
     assert model_from_command_line(["/opt/llama-server", "--mmproj", "/tmp/projector.gguf"]) is None
     assert model_from_command_line(["/opt/llama-server", "-m", "--port", "8080"]) is None
     assert model_from_command_line(["vllm", "serve"]) is None
@@ -56,3 +57,31 @@ def test_model_for_pid_reads_arguments():
     process.cmdline.return_value = INF1_Q4
     with patch("core.process_models.psutil.Process", return_value=process):
         assert model_for_pid("696825") == "qwen38-q4"
+
+
+def test_generic_model_arguments():
+    assert model_from_command_line(["engine", "-m", "/tmp/weights.gguf"]) == "weights.gguf"
+    assert model_from_command_line(["engine", "--model=/models/workspace"]) == "workspace"
+    assert model_from_command_line(["engine", "weights.GGUF"]) == "weights.GGUF"
+    assert model_from_command_line(["engine", "a.gguf", "b.gguf"]) is None
+
+
+def test_listener_fallback_checks_ownership_and_reads_model():
+    process = MagicMock()
+    process.cmdline.return_value = ["custom-engine", "--port=8123"]
+    process.connections.return_value = []
+    response = MagicMock(status=200)
+    response.read.return_value = b'{"data":[{"id":"lab/model"}]}'
+    with (
+        patch("core.process_models.psutil.Process", return_value=process),
+        patch("core.process_models.HTTPConnection") as connection,
+    ):
+        assert model_for_pid(25) is None
+        connection.assert_not_called()
+        process.connections.return_value = [
+            SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(port=8123, ip="0.0.0.0"))
+        ]
+        connection.return_value.getresponse.return_value = response
+        assert model_for_pid(25) == "lab/model"
+        connection.assert_called_once_with("127.0.0.1", 8123, timeout=0.25)
+        connection.return_value.request.assert_called_once_with("GET", "/v1/models")

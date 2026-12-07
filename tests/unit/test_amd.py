@@ -71,7 +71,11 @@ class TestAMDCollection:
             '--alias', 'qwen38-q4'
         ]
         with patch('psutil.Process', return_value=process):
-            record = collector._build_process_record({'pid': 18679, 'name': 'llama-server'}, '0')
+            record = collector._extract_process_records(
+                [{'gpu': 0, 'processes': [{'pid': 18679, 'name': 'llama-server',
+                                            'mem_usage': {'value': 3, 'unit': 'GB'}}]}],
+                {'0': '0'}, {},
+            )[0]
         assert record['model'] == 'qwen38-q4'
 
     def test_fixture_values_and_units(self):
@@ -209,11 +213,11 @@ class TestAMDCollection:
         process_payload = [
             {
                 "gpu": 0,
-                "process_list": [{"process_info": {"name": "card-two", "pid": 202}}],
+                "process_list": [{"process_info": {"name": "card-two", "pid": 202, "mem_usage": {"value": 1}}}],
             },
             {
                 "gpu": 1,
-                "process_list": [{"process_info": {"name": "card-one", "pid": 101}}],
+                "process_list": [{"process_info": {"name": "card-one", "pid": 101, "mem_usage": {"value": 1}}}],
             },
         ]
         metric_payload = {
@@ -344,3 +348,35 @@ class TestAMDCollection:
             data, processes = collector.collect()
         assert data["0"]["memory_total"] > 0
         assert processes == []
+
+
+def test_kernel_residency_overrides_visible_card_rows(tmp_path, monkeypatch):
+    collector = _collector()
+    monkeypatch.setattr("core.amd.KFD_PROCESSES", tmp_path)
+    process_root = tmp_path / "1698"
+    process_root.mkdir()
+    (process_root / "vram_29921").write_text("24757153792")
+    (process_root / "vram_62528").write_text("0")
+
+    def process(pid, name, memory):
+        return {"pid": pid, "name": name, "memory_usage": {
+            "vram_mem": {"value": memory, "unit": "B"},
+            "gtt_mem": {"value": 2048000, "unit": "B"},
+        }}
+
+    # SMI indices are reversed relative to the stable device IDs.
+    ordinals = {"0": "1", "1": "0"}
+    listing = [{"gpu": 0, "kfd_id": 62528}, {"gpu": 1, "kfd_id": 29921}]
+    records = [
+        {"gpu": 0, "process_list": [
+            process(1698, "llama-server", 40000),
+            process(7, "other-engine", 1),
+            process(8, "gtt-only", 0),
+        ]},
+        {"gpu": 1, "process_list": [process(1698, "llama-server", 24112620000)]},
+    ]
+    names = {"1698": "Bolt", "7": "AnotherModel.gguf"}
+    with patch("core.amd.model_for_pid", side_effect=names.__getitem__):
+        result = collector._extract_process_records(records, ordinals, collector._kfd_gpu_ids(listing, ordinals))
+    assert [(p["gpu_id"], p["model"]) for p in result] == [("1", "AnotherModel.gguf"), ("0", "Bolt")]
+    assert result[1]["memory"] == 24757153792 / 1024**2
