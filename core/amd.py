@@ -304,6 +304,7 @@ class AMDCollector:
         self._smi_metrics: dict[str, dict] = {}
         self._smi_names: dict[str, str] = {}
         self._fallback_names: dict[str, str] = {}
+        self._reported_inactive_kfd = False
 
     @staticmethod
     def _gpu_id_for_device(device: AMDDevice) -> str:
@@ -660,25 +661,30 @@ class AMDCollector:
                 if not isinstance(info, dict) or not self._valid_process(info.get("pid"), info.get("name")):
                     continue
                 pid = str(info["pid"])
-                memory_mib = self._resident_memory_mib(info, kfd_gpu_ids.get(gpu_id))
-                if memory_mib is None or memory_mib <= 0:
+                memory_mib, kernel_confirmed = self._resident_memory_mib(info, kfd_gpu_ids.get(gpu_id))
+                if kernel_confirmed and memory_mib == 0:
                     continue
                 if pid not in models:
                     models[pid] = model_for_pid(pid)
                 process_records.append(self._build_process_record(info, gpu_id, memory_mib, models[pid]))
         return process_records
 
-    def _resident_memory_mib(self, process_info: dict, kfd_id: int | None) -> float | None:
+    def _resident_memory_mib(
+        self, process_info: dict, kfd_id: int | None
+    ) -> tuple[float | None, bool]:
         # Older amd-smi releases can list a process on every visible card.
         if kfd_id is not None:
             pid = str(int(process_info["pid"]))
             vram = _read_number(KFD_PROCESSES / pid / f"vram_{kfd_id}")
             if vram is not None and vram >= 0:
-                return _value_in_mib(vram)
-        return self._process_memory_mib(process_info)
+                return _value_in_mib(vram), True
+        if not self._reported_inactive_kfd:
+            logger.warning("AMD per-card process memory could not be verified by KFD; using amd-smi process listings")
+            self._reported_inactive_kfd = True
+        return self._process_memory_mib(process_info), False
 
     def _build_process_record(
-        self, process_info: dict, gpu_id: str, memory_mib: float, model: str | None
+        self, process_info: dict, gpu_id: str, memory_mib: float | None, model: str | None
     ) -> dict:
         process_record = {
             "pid": str(process_info["pid"]),
@@ -688,7 +694,8 @@ class AMDCollector:
         device_uuid = self._device_uuid(gpu_id)
         if device_uuid is not None:
             process_record["gpu_uuid"] = device_uuid
-        process_record["memory"] = memory_mib
+        if memory_mib is not None:
+            process_record["memory"] = memory_mib
         if model:
             process_record["model"] = model
         return process_record

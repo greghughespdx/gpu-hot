@@ -4,8 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psutil
+import pytest
 
-from core.process_models import model_for_pid, model_from_command_line
+from core.process_models import _cached_listener_model, model_for_pid, model_from_command_line
 
 
 INF1_Q4 = [
@@ -63,25 +64,60 @@ def test_generic_model_arguments():
     assert model_from_command_line(["engine", "-m", "/tmp/weights.gguf"]) == "weights.gguf"
     assert model_from_command_line(["engine", "--model=/models/workspace"]) == "workspace"
     assert model_from_command_line(["engine", "weights.GGUF"]) == "weights.GGUF"
-    assert model_from_command_line(["engine", "a.gguf", "b.gguf"]) is None
+    assert model_from_command_line(["engine", "a.gguf", "b.gguf"]) == "a.gguf"
 
 
-def test_listener_fallback_checks_ownership_and_reads_model():
+@pytest.mark.parametrize("argv", [
+    ["driver", "--model=https://user:SYNTHETIC_SECRET@host"],
+    ["driver", "--api-key", "synthetic-secret.gguf"],
+    ["driver", "--lora", "adapter.gguf"],
+    ["git", "commit", "-m", "fix/SYNTHETIC_SECRET"],
+    ["llama-server", "--model", "https://private-token@example.invalid/model.gguf"],
+])
+def test_secrets_and_adapter_arguments_never_become_model_labels(argv):
+    assert model_from_command_line(argv) is None
+
+
+def test_listener_fallback_checks_ownership_caches_misses_and_separates_pid_reuse():
     process = MagicMock()
     process.cmdline.return_value = ["custom-engine", "--port=8123"]
+    process.create_time.return_value = 1
     process.connections.return_value = []
     response = MagicMock(status=200)
     response.read.return_value = b'{"data":[{"id":"lab/model"}]}'
+    _cached_listener_model.cache_clear()
     with (
         patch("core.process_models.psutil.Process", return_value=process),
+        patch("core.process_models._same_network_namespace", return_value=True),
         patch("core.process_models.HTTPConnection") as connection,
+        patch("core.process_models.time.monotonic", return_value=100),
     ):
         assert model_for_pid(25) is None
         connection.assert_not_called()
         process.connections.return_value = [
             SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(port=8123, ip="0.0.0.0"))
         ]
+        assert model_for_pid(25) is None
+        connection.assert_not_called()
+
+        process.create_time.return_value = 2
         connection.return_value.getresponse.return_value = response
+        assert model_for_pid(25) == "lab/model"
         assert model_for_pid(25) == "lab/model"
         connection.assert_called_once_with("127.0.0.1", 8123, timeout=0.25)
         connection.return_value.request.assert_called_once_with("GET", "/v1/models")
+
+
+def test_listener_in_another_network_namespace_is_never_probed():
+    process = MagicMock()
+    process.cmdline.return_value = ["custom-engine", "--port=8123"]
+    process.create_time.return_value = 3
+    _cached_listener_model.cache_clear()
+    with (
+        patch("core.process_models.psutil.Process", return_value=process),
+        patch("core.process_models._same_network_namespace", return_value=False),
+        patch("core.process_models.HTTPConnection") as connection,
+    ):
+        assert model_for_pid(25) is None
+        process.connections.assert_not_called()
+        connection.assert_not_called()
