@@ -1,12 +1,23 @@
 """Model labels come from recognized process arguments, not a model catalog."""
 
+from contextlib import suppress
+import os
+import socket
+from threading import Thread
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import psutil
 import pytest
 
-from core.process_models import _cached_listener_model, model_for_pid, model_from_command_line
+from core.process_models import (
+    MODEL_PROBE_TIMEOUT,
+    _cached_listener_model,
+    _model_from_listener,
+    model_for_pid,
+    model_from_command_line,
+)
 
 
 INF1_Q4 = [
@@ -127,3 +138,65 @@ def test_listener_in_another_network_namespace_is_never_probed():
         assert model_for_pid(25) is None
         process.connections.assert_not_called()
         connection.assert_not_called()
+
+
+@pytest.mark.parametrize("drip_headers", [True, False], ids=["headers", "body"])
+def test_owned_listener_cannot_extend_deadline_with_slow_drips(drip_headers):
+    body = b'{"data":[{"id":"test/model"}]}'
+    headers = f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    requests = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(3)
+        port = listener.getsockname()[1]
+
+        def serve():
+            with suppress(OSError):
+                client, _ = listener.accept()
+                with client:
+                    client.settimeout(3)
+                    request = b""
+                    while b"\r\n\r\n" not in request:
+                        block = client.recv(4096)
+                        if not block:
+                            return
+                        request += block
+                    requests.append(request.split(b"\r\n", 1)[0])
+                    if not drip_headers:
+                        client.sendall(headers)
+                    for byte in headers + body if drip_headers else body:
+                        client.sendall(bytes([byte]))
+                        time.sleep(MODEL_PROBE_TIMEOUT / 5)
+
+        server = Thread(target=serve)
+        server.start()
+        _cached_listener_model.cache_clear()
+        process = psutil.Process(os.getpid())
+        try:
+            with patch("core.process_models._same_network_namespace", return_value=True):
+                start = time.monotonic()
+                model = _cached_listener_model(process.pid, process.create_time(), port, 0)
+                duration = time.monotonic() - start
+        finally:
+            server.join(timeout=4)
+    assert not server.is_alive()
+    assert requests == [b"GET /v1/models HTTP/1.1"]
+    assert model is None
+    # The stub takes over a second without the wall timer. Leave headroom for CI.
+    assert duration < 3 * MODEL_PROBE_TIMEOUT
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["on-time", "after-deadline"])
+def test_complete_payload_is_accepted_only_before_deadline(late):
+    process = MagicMock()
+    process.connections.return_value = [
+        SimpleNamespace(status=psutil.CONN_LISTEN, laddr=SimpleNamespace(port=8123, ip="127.0.0.1"))
+    ]
+    response = MagicMock(status=200)
+    response.read.return_value = b'{"data":[{"id":"test/model"}]}'
+    completed_at = 100 + MODEL_PROBE_TIMEOUT + (0.01 if late else -0.01)
+    with (
+        patch("core.process_models.HTTPConnection") as connection,
+        patch("core.process_models.time.monotonic", side_effect=[100, 100, completed_at]),
+    ):
+        connection.return_value.getresponse.return_value = response
+        assert _model_from_listener(process, 8123) == (None if late else "test/model")
