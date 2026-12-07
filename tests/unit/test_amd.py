@@ -92,11 +92,16 @@ class TestAMDCollection:
             {'name': 'gpt-oss-32k:latest', 'digest': 'first', 'size_vram': 16 * 1024 ** 3},
             {'name': 'gemma3', 'digest': 'second', 'size_vram': 5 * 1024 ** 3},
         ]}).encode()
-        process_info = {'pid': 18679, 'name': 'llama-server',
-                        'memory_usage': {'vram_mem': {'value': 16384, 'unit': 'MiB'}}}
+        processes = [
+            {'gpu': gpu, 'processes': [{'pid': 18679, 'name': 'llama-server',
+                                      'memory_usage': {'vram_mem': {'value': memory, 'unit': 'MiB'}}}]}
+            for gpu, memory in ((0, 16384), (1, 5120))
+        ]
         with patch('psutil.Process', return_value=process), patch('core.process_models.request.urlopen', return_value=response):
-            record = _collector()._build_process_record(process_info, '0')
-        assert record['model'] == 'gpt-oss-32k:latest'
+            records = _collector()._extract_process_records(processes, {'0': '0', '1': '1'}, {})
+        assert [(row['gpu_id'], row['model']) for row in records] == [
+            ('0', 'gpt-oss-32k:latest'), ('1', 'gemma3'),
+        ]
 
     def test_fixture_values_and_units(self):
         data, processes = _collector().collect()
