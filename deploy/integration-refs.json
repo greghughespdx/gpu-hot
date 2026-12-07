@@ -29,6 +29,10 @@
     {
       "name": "AMD GPU process residency and explicit model labels",
       "commit": "4244b8303d1b86fdc3a9742e43ab11a42fd54e92"
+    },
+    {
+      "name": "Require kernel residency and keep model naming local to explicit arguments",
+      "commit": "3f38e969588b7126298d3dae854445a092a556f0"
     }
   ],
   "upstream_review": {
