@@ -71,6 +71,12 @@ def test_generic_model_arguments():
     ["driver", "--model=https://user:SYNTHETIC_SECRET@host"],
     ["driver", "--api-key", "synthetic-secret.gguf"],
     ["driver", "--lora", "adapter.gguf"],
+    ["driver", "--hf-token", "synthetic-secret.gguf"],
+    ["driver", "--api-key=synthetic-secret.gguf"],
+    ["driver", "KEY=synthetic-secret.gguf"],
+    ["driver", "--model", "/models/access_token=synthetic-secret.gguf"],
+    ["driver", "--model", "/models/key=synthetic-secret/model.gguf"],
+    ["driver", "--model", "/models/key%3Dsynthetic-secret.gguf"],
     ["git", "commit", "-m", "fix/SYNTHETIC_SECRET"],
     ["llama-server", "--model", "https://private-token@example.invalid/model.gguf"],
 ])

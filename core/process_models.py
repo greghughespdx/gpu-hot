@@ -74,7 +74,7 @@ def model_from_command_line(argv: list[str] | tuple[str, ...]) -> str | None:
 
 def _safe_model_name(name: str | None) -> str | None:
     if not name or not name.isprintable() or len(name) > 1024 or any(
-        delimiter in name for delimiter in ("://", "@", "?", "#")
+        delimiter in name for delimiter in ("://", "@", "?", "#", "=", "%")
     ):
         return None
     return name.strip() or None
